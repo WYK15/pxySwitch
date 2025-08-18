@@ -21,28 +21,16 @@
     uint32_t networkAddress = ipAddress & mask;
     uint32_t broadcastAddress = networkAddress | (~mask);
 
-    // 限制扫描范围 - 只扫描常用网段，避免大范围扫描
-    uint32_t maxScanRange = 50; // 最多扫描50个IP地址
-    uint32_t scanStart = networkAddress + 1;
-    uint32_t scanEnd = MIN(broadcastAddress - 1, scanStart + maxScanRange);
+    // 扫描整个网络段的所有IP地址
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(50); // 限制并发数，避免系统资源耗尽
     
-    // 如果网络太大，只扫描当前IP附近的地址
-    if (broadcastAddress - networkAddress > maxScanRange * 2) {
-        uint32_t currentHost = ipAddress & (~mask);
-        scanStart = MAX(networkAddress + 1, networkAddress + (currentHost > maxScanRange/2 ? currentHost - maxScanRange/2 : 1));
-        scanEnd = MIN(broadcastAddress - 1, scanStart + maxScanRange);
-    }
-
-    // 并行扫描优化 - 使用更高并发
-    dispatch_semaphore_t semaphore = dispatch_semaphore_create(20); // 限制并发数
-    
-    for (uint32_t currentIP = scanStart; currentIP <= scanEnd; currentIP++) {
+    for (uint32_t currentIP = networkAddress + 1; currentIP < broadcastAddress; currentIP++) {
         NSString *ip = [self uint32ToIPAddress:currentIP];
         
         dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
         dispatch_group_async(scanGroup, scanQue, ^{
             @try {
-                BOOL canReach = [self checkProxyAtIP:ip port:port timeout:0.1]; // 减少超时时间
+                BOOL canReach = [self checkProxyAtIP:ip port:port timeout:0.2];
                 if (canReach) {
                     @synchronized (services) {
                         [services addObject:[ip stringByAppendingFormat:@":%ld", port]];
