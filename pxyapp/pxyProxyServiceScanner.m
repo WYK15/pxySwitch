@@ -21,16 +21,35 @@
     uint32_t networkAddress = ipAddress & mask;
     uint32_t broadcastAddress = networkAddress | (~mask);
 
-    // 遍历网络中的所有IP地址
-    for (uint32_t currentIP = networkAddress + 1; currentIP < broadcastAddress; currentIP++) {
+    // 限制扫描范围 - 只扫描常用网段，避免大范围扫描
+    uint32_t maxScanRange = 50; // 最多扫描50个IP地址
+    uint32_t scanStart = networkAddress + 1;
+    uint32_t scanEnd = MIN(broadcastAddress - 1, scanStart + maxScanRange);
+    
+    // 如果网络太大，只扫描当前IP附近的地址
+    if (broadcastAddress - networkAddress > maxScanRange * 2) {
+        uint32_t currentHost = ipAddress & (~mask);
+        scanStart = MAX(networkAddress + 1, networkAddress + (currentHost > maxScanRange/2 ? currentHost - maxScanRange/2 : 1));
+        scanEnd = MIN(broadcastAddress - 1, scanStart + maxScanRange);
+    }
+
+    // 并行扫描优化 - 使用更高并发
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(20); // 限制并发数
+    
+    for (uint32_t currentIP = scanStart; currentIP <= scanEnd; currentIP++) {
         NSString *ip = [self uint32ToIPAddress:currentIP];
         
+        dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
         dispatch_group_async(scanGroup, scanQue, ^{
-            BOOL canReach = [self checkProxyAtIP:ip port:port];
-            if (canReach) {
-                @synchronized (services) {  // 线程安全
-                    [services addObject:[ip stringByAppendingFormat:@":%ld", port]];
+            @try {
+                BOOL canReach = [self checkProxyAtIP:ip port:port timeout:0.1]; // 减少超时时间
+                if (canReach) {
+                    @synchronized (services) {
+                        [services addObject:[ip stringByAppendingFormat:@":%ld", port]];
+                    }
                 }
+            } @finally {
+                dispatch_semaphore_signal(semaphore);
             }
         });
     }
@@ -113,44 +132,62 @@
 }
 
 + (BOOL)checkProxyAtIP:(NSString *)ip port:(int)port {
+    return [self checkProxyAtIP:ip port:port timeout:0.2]; // 默认200ms超时
+}
+
++ (BOOL)checkProxyAtIP:(NSString *)ip port:(int)port timeout:(NSTimeInterval)timeout {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
         return NO;
     }
 
-    // 设置 socket 为非阻塞模式
-    fcntl(sock, F_SETFL, O_NONBLOCK);
+    // 设置为非阻塞模式
+    int flags = fcntl(sock, F_GETFL, 0);
+    fcntl(sock, F_SETFL, flags | O_NONBLOCK);
 
     struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    inet_pton(AF_INET, [ip UTF8String], &addr.sin_addr);
+    addr.sin_addr.s_addr = inet_addr([ip UTF8String]);
 
-    connect(sock, (struct sockaddr *)&addr, sizeof(addr));
+    // 尝试连接
+    int error = connect(sock, (struct sockaddr *)&addr, sizeof(addr));
+    if (error == 0) {
+        close(sock);
+        return YES;
+    }
 
-    // 用 select 等待连接结果
+    if (errno != EINPROGRESS) {
+        close(sock);
+        return NO;
+    }
+
+    // 使用select等待连接完成
     fd_set writeSet;
     FD_ZERO(&writeSet);
     FD_SET(sock, &writeSet);
 
-    struct timeval timeout;
-    timeout.tv_sec = 0;
-    timeout.tv_usec = 200 * 1000; // 200 ms
+    struct timeval tv;
+    tv.tv_sec = (long)timeout;
+    tv.tv_usec = (long)((timeout - (long)timeout) * 1000000);
 
-    int ready = select(sock + 1, NULL, &writeSet, NULL, &timeout);
-
-    int error = -1;
-    if (ready > 0) {
-        socklen_t len = sizeof(error);
-        getsockopt(sock, SOL_SOCKET, SO_ERROR, &error, &len);
+    error = select(sock + 1, NULL, &writeSet, NULL, &tv);
+    
+    if (error == 1) {
+        int sockoptError = 0;
+        socklen_t len = sizeof(sockoptError);
+        getsockopt(sock, SOL_SOCKET, SO_ERROR, &sockoptError, &len);
         
-        if (error == 0) {
+        if (sockoptError == 0) {
             NSLog(@"🔓 Found open port at %@:%d", ip, port);
+            close(sock);
+            return YES;
         }
     }
 
     close(sock);
-    return error == 0;
+    return NO;
 }
 
 @end
