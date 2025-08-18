@@ -13,12 +13,17 @@
     
     NSMutableArray *services = [NSMutableArray array];
     NSString *ipaddr = [self getLocalIPAddressForCurrentWiFi];
-    NSMutableArray *ipCom = [NSMutableArray arrayWithArray:[ipaddr componentsSeparatedByString:@"."]];
-    [ipCom removeLastObject];
-    NSString *baseIP = [ipCom componentsJoinedByString:@"."];
+    NSString *subnetMask = [self getSubnetMaskForCurrentWiFi];
 
-    for (int i = 1; i <= 255; i++) {
-        NSString *ip = [NSString stringWithFormat:@"%@.%d", baseIP, i];
+    // 计算网络地址和广播地址
+    uint32_t ipAddress = [self ipAddressToUInt32:ipaddr];
+    uint32_t mask = [self ipAddressToUInt32:subnetMask];
+    uint32_t networkAddress = ipAddress & mask;
+    uint32_t broadcastAddress = networkAddress | (~mask);
+
+    // 遍历网络中的所有IP地址
+    for (uint32_t currentIP = networkAddress + 1; currentIP < broadcastAddress; currentIP++) {
+        NSString *ip = [self uint32ToIPAddress:currentIP];
         
         dispatch_group_async(scanGroup, scanQue, ^{
             BOOL canReach = [self checkProxyAtIP:ip port:port];
@@ -62,6 +67,50 @@
     return address;
 }
 
++ (NSString*) getSubnetMaskForCurrentWiFi {
+    NSString *subnetMask = @"255.255.255.0"; // 默认子网掩码
+    struct ifaddrs *interfaces = NULL;
+    struct ifaddrs *temp_addr = NULL;
+    int success = 0;
+    
+    success = getifaddrs(&interfaces);
+    if (success == 0) {
+        temp_addr = interfaces;
+        while (temp_addr != NULL) {
+            if (temp_addr->ifa_addr->sa_family == AF_INET) {
+                if ([[NSString stringWithUTF8String:temp_addr->ifa_name] isEqualToString:@"en0"]) {
+                    subnetMask = [NSString stringWithUTF8String:inet_ntoa(((struct sockaddr_in *)temp_addr->ifa_netmask)->sin_addr)];
+                }
+            }
+            temp_addr = temp_addr->ifa_next;
+        }
+    }
+    
+    freeifaddrs(interfaces);
+    return subnetMask;
+}
+
++ (uint32_t)ipAddressToUInt32:(NSString *)ipAddress {
+    NSArray *components = [ipAddress componentsSeparatedByString:@"."];
+    if (components.count != 4) return 0;
+    
+    uint32_t result = 0;
+    for (int i = 0; i < 4; i++) {
+        result |= ([components[i] integerValue] & 0xFF) << (24 - (i * 8));
+    }
+    return result;
+}
+
++ (NSString *)uint32ToIPAddress:(uint32_t)ipAddress {
+    NSMutableString *result = [NSMutableString string];
+    
+    for (int i = 0; i < 4; i++) {
+        uint8_t octet = (ipAddress >> (24 - (i * 8))) & 0xFF;
+        [result appendFormat:@"%@%hhu", i > 0 ? @"." : @"", octet];
+    }
+    
+    return result;
+}
 
 + (BOOL)checkProxyAtIP:(NSString *)ip port:(int)port {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
