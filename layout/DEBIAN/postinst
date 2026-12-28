@@ -1,2 +1,8 @@
+#!/bin/sh
 sleep 1
-uicache
+if [ -x /var/jb/usr/bin/uicache ]; then
+    /var/jb/usr/bin/uicache -p /var/jb/Applications/pxyapp.app
+elif command -v uicache >/dev/null 2>&1; then
+    uicache -p /Applications/pxyapp.app
+fi
+exit 0
